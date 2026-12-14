@@ -1,6 +1,5 @@
 import { createClient } from "@libsql/client";
-import { sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/libsql";
+import { getTableColumns, getTableName, sql } from "drizzle-orm";
 import fs from "node:fs";
 import path from "node:path";
 import { db, dbPath, isEmbeddedReplica, rawClient, schema } from "~/.server/db";
@@ -131,11 +130,10 @@ export async function restoreBackup(filename: string): Promise<string | null> {
   const backupClient = createClient({ url: `file:${source}` });
   let snapshot: { table: (typeof DATA_TABLES)[number]; rows: Record<string, unknown>[] }[];
   try {
-    const backupDb = drizzle(backupClient, { schema });
     snapshot = await Promise.all(
       DATA_TABLES.map(async (table) => ({
         table,
-        rows: await backupDb.select().from(table as never),
+        rows: await readBackupTable(backupClient, table),
       })),
     );
   } finally {
@@ -146,10 +144,61 @@ export async function restoreBackup(filename: string): Promise<string | null> {
     await tx.run(sql`PRAGMA defer_foreign_keys = ON`);
     for (const { table } of snapshot) await tx.delete(table).run();
     for (const { table, rows } of snapshot) {
-      if (rows.length > 0) await tx.insert(table).values(rows as never).run();
+      // Chunked, because one multi-row insert binds a parameter per column per
+      // row and SQLite caps how many a statement may carry: a household's
+      // ledger is tens of thousands of rows and reloading it in one statement
+      // fails outright with "too many SQL variables". The chunk is sized in
+      // *parameters* rather than rows, since the widest table here has 15
+      // columns and the narrowest 3.
+      const perChunk = Math.max(
+        1,
+        Math.floor(MAX_INSERT_PARAMS / Object.keys(getTableColumns(table)).length),
+      );
+      for (let i = 0; i < rows.length; i += perChunk) {
+        await tx.insert(table).values(rows.slice(i, i + perChunk) as never).run();
+      }
     }
   });
   return null;
+}
+
+/**
+ * Bound parameters one insert may carry. SQLite's own default ceiling is 32766
+ * (999 on builds older than 3.32); well under either leaves room for the limit
+ * a future libSQL build might pick without making the restore a row-at-a-time
+ * loop, which under Turso would be one network round trip per row.
+ */
+const MAX_INSERT_PARAMS = 900;
+
+/**
+ * Read one table out of a backup, keeping only the columns the *current*
+ * schema has and taking nothing from the backup that it doesn't.
+ *
+ * `select *` and an explicit column intersection, rather than the obvious
+ * `drizzle.select().from(table)`: that builds its column list from the live
+ * schema and asks the backup for columns it may never have had. Every column
+ * added to a table since a backup was taken — `accounts.statement_day` is the
+ * most recent — would make that query fail with `no such column` and render
+ * every older backup unrestorable, which is the one thing a backup may not do.
+ * A column the backup lacks is simply absent from the insert, so the live
+ * default fills it; a column it has and the schema has since dropped is
+ * ignored the same way.
+ */
+async function readBackupTable(
+  client: ReturnType<typeof createClient>,
+  table: (typeof DATA_TABLES)[number],
+): Promise<Record<string, unknown>[]> {
+  const columns = getTableColumns(table);
+  const result = await client.execute(`select * from "${getTableName(table)}"`);
+  const at = new Map(result.columns.map((name, index) => [name, index]));
+  return result.rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (const [property, column] of Object.entries(columns)) {
+      const index = at.get(column.name);
+      if (index != null) out[property] = row[index];
+    }
+    return out;
+  });
 }
 
 export function deleteBackup(filename: string): string | null {

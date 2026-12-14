@@ -46,6 +46,23 @@ export const accounts = sqliteTable("accounts", {
   kind: text("kind", { enum: ACCOUNT_KINDS }).notNull(),
   accountType: text("account_type", { enum: ACCOUNT_TYPES }).notNull(),
   lastFour: text("last_four"),
+  /**
+   * The day of the month this account's statement closes, 1–31, clamped to the
+   * month's last day — so 31 is how "month end" is spelled and February needs
+   * no special case. Null until a statement has been imported or somebody sets
+   * it, and every statement an account will ever have arrives on this cycle:
+   * it is what lets the app say which statements are missing and for which
+   * dates rather than leaving that to memory.
+   */
+  statementDay: integer("statement_day"),
+  /**
+   * Where `statementDay` came from. `observed` is inferred from the period ends
+   * of the statements already on file and is recomputed as more arrive; `user`
+   * was typed in and is never overwritten by that pass — a statement's period
+   * end is only ever evidence, and a person who has the actual schedule in
+   * front of them outranks it.
+   */
+  statementDaySource: text("statement_day_source", { enum: ["user", "observed"] }),
   isActive: integer("is_active", { mode: "boolean" }).notNull().default(true),
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: createdAt(),
@@ -55,6 +72,16 @@ export const categories = sqliteTable("categories", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull().unique(),
   spendingClass: text("spending_class", { enum: SPENDING_CLASSES }).notNull(),
+  /**
+   * Seeds `transactions.isOneTime` when a row lands in this category, for the
+   * categories that are one-time by nature (a renovation, a vehicle purchase).
+   * Only a *default* — the flag lives on the transaction, because one-time is a
+   * property of the payment and not of the category: `Home Upgrades & Repairs`
+   * holds a $100k kitchen and a $46 hardware run in the same breath.
+   */
+  defaultOneTime: integer("default_one_time", { mode: "boolean" })
+    .notNull()
+    .default(false),
   isArchived: integer("is_archived", { mode: "boolean" })
     .notNull()
     .default(false),
@@ -97,6 +124,25 @@ export const transactions = sqliteTable(
     transferAccountId: integer("transfer_account_id").references(
       () => accounts.id,
     ),
+    /**
+     * Excluded from the ongoing-cashflow baseline: a house renovation, a
+     * vehicle purchase, a lump-sum tax bill — money that moved once and says
+     * nothing about next month.
+     *
+     * **Orthogonal to `spendingClass`, and that is the whole point.** A $100k
+     * kitchen is `living` and a windfall is `income`; both are one-time. There
+     * is no set of categories that expresses both axes without doubling the
+     * category list, which is why this is a column and not a class.
+     *
+     * **It applies to income as much as to spending.** A brokerage withdrawal
+     * booked as income inflates the baseline exactly as a renovation deflates
+     * it, so `netSavingsByMonth` drops flagged rows from *both* sides. A row
+     * can be one-time and still be miscategorized — the flag says "don't
+     * extrapolate from this", not "this is filed correctly".
+     */
+    isOneTime: integer("is_one_time", { mode: "boolean" })
+      .notNull()
+      .default(false),
     notes: text("notes"),
     importBatchId: integer("import_batch_id").references(
       () => importBatches.id,

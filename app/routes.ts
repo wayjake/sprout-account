@@ -57,4 +57,7 @@ export default [
   // The bulk import driver — one step per POST, posted to dozens of times in a
   // row, so it stays outside the layouts too.
   route("api/bulk/step", "routes/api.bulk-step.ts"),
+  // MCP endpoint for agents (Claude Code) to drive the bulk statement import.
+  // In-process with the step route above on purpose — see app/.server/mcp.ts.
+  route("mcp", "routes/api.mcp.ts"),
 ] satisfies RouteConfig;

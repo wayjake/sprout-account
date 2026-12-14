@@ -562,7 +562,18 @@ async function settleAccount(
     });
     return 0;
   }
-  if (consensus) {
+  // Consensus *breaks* a tie; it does not overrule one. When the probes
+  // positively implicated a set of accounts, the answer is inside that set —
+  // the folder may say which, never that it is some other account entirely.
+  // Without this, a Goldman Sachs statement tied between the household's two
+  // Apple Cards was filed against an American Express account instead, on the
+  // strength of one settled neighbour. That is the opposite of the incident
+  // consensus exists for, where the odd statement out matched *nothing* and
+  // its siblings supplied the account it named badly; there the probes
+  // implicate no one, so the folder still speaks.
+  const usable =
+    consensus && (hit.kind !== "ambiguous" || hit.candidates.some((c) => c.id === consensus.id));
+  if (usable && consensus) {
     await setFile(file.id, {
       status: "identified",
       accountId: consensus.id,
@@ -615,8 +626,21 @@ async function settleAccount(
 }
 
 /**
+ * How many settled statements it takes before a folder is agreeing about
+ * anything. One is not a consensus, it is a single file — and because covers
+ * are read three at a time while accounts settle one at a time, the very first
+ * statement of a run is routinely the only one settled when the second asks.
+ * A mixed folder therefore filed its second statement against whatever its
+ * first happened to be: eight statements for eight different accounts, and an
+ * Apple Card landed in an American Express account because the Amex statement
+ * sorted ahead of it. The rule only ever meant "the *rest* of this folder",
+ * which takes at least two to say.
+ */
+const MIN_CONSENSUS_FILES = 2;
+
+/**
  * The one account every already-settled statement in this file's folder went
- * to, or null if they disagree or there aren't any yet. Files picked
+ * to, or null if they disagree or there aren't enough of them yet. Files picked
  * individually have no folder, so the run itself stands in for one.
  */
 export async function folderConsensus(
@@ -634,11 +658,9 @@ export async function folderConsensus(
       ),
     );
 
-  const ids = new Set(
-    siblings
-      .filter((s) => (dir ? (s.relPath ?? "").startsWith(dir) : true))
-      .map((s) => s.accountId!),
-  );
+  const settled = siblings.filter((s) => (dir ? (s.relPath ?? "").startsWith(dir) : true));
+  if (settled.length < MIN_CONSENSUS_FILES) return null;
+  const ids = new Set(settled.map((s) => s.accountId!));
   if (ids.size !== 1) return null;
   return accounts.find((a) => a.id === [...ids][0]) ?? null;
 }

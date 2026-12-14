@@ -153,6 +153,9 @@ export async function action({ params, request }: Route.ActionArgs) {
     const categoryId = form.get("categoryId")
       ? Number(form.get("categoryId"))
       : null;
+    // An unchecked checkbox submits nothing, so its absence *is* the false —
+    // which is what makes this a real toggle rather than a one-way flag.
+    const isOneTime = form.get("oneTime") != null;
     if (amountCents == null) {
       return data({ error: "Invalid amount" }, { status: 400 });
     }
@@ -163,6 +166,7 @@ export async function action({ params, request }: Route.ActionArgs) {
         amountCents,
         notes,
         categoryId,
+        isOneTime,
         // Saving *is* the confirmation, even when the category came back
         // unchanged. This window is the only place anything gets categorized
         // now, so leaving a suggestion at source `ai` because the user agreed
@@ -637,14 +641,15 @@ export default function TransactionDetail({
   // going back to the list means going back to the same page of it.
   const close = () => navigate({ pathname: "/transactions", search });
 
-  // Auto-advance: one save, one step down the list. Compared by identity
-  // against the last result acted on — the window stays mounted while the id in
-  // the URL changes, so a stale `fetcher.data` would otherwise walk the whole
-  // register on one click.
+  // What a successful save does next: step down the list, or — with the
+  // preference off — shut the window, since filing the row is the whole reason
+  // it was opened. Compared by identity against the last result acted on — the
+  // window stays mounted while the id in the URL changes, so a stale
+  // `fetcher.data` would otherwise walk the whole register on one click.
   const advancedOn = useRef<unknown>(null);
   // Filing a row as a transfer is what makes the transfer picker appear, and it
-  // appears on this render — walking away now would hand out an instruction and
-  // then make it impossible to follow.
+  // appears on this render — leaving now, by either route, would hand out an
+  // instruction and then make it impossible to follow.
   const awaitingLink =
     txn.category?.spendingClass === "transfer" &&
     !txn.transferPeerId &&
@@ -654,9 +659,14 @@ export default function TransactionDetail({
     const result = saveFetcher.data;
     if (!result || advancedOn.current === result) return;
     advancedOn.current = result;
-    if (autoNext && result.ok && !awaitingLink && neighbors.next) {
-      navigate(`/transactions/${neighbors.next.id}${search}`);
+    if (!result.ok || awaitingLink) return;
+    if (autoNext) {
+      // No next row is the end of the register, and closing there would look
+      // like the save had failed to keep its own promise. Stay put.
+      if (neighbors.next) navigate(`/transactions/${neighbors.next.id}${search}`);
+      return;
     }
+    close();
   }, [
     saveFetcher.state,
     saveFetcher.data,
@@ -665,6 +675,7 @@ export default function TransactionDetail({
     neighbors.next,
     navigate,
     search,
+    close,
   ]);
 
   // Unlike the settings panes, this dialog unmounts when it closes, so the
@@ -821,12 +832,32 @@ export default function TransactionDetail({
                 <input name="notes" defaultValue={txn.notes ?? ""} className={inputClass} />
               </Field>
             </div>
-            <div className="col-span-2 flex items-center justify-end gap-3">
-              {autoNext && neighbors.next && (
-                <span className="text-[11px] text-gray-500">
-                  Saving moves on to {neighbors.next.merchant}.
+            <div className="col-span-2">
+              <label className="flex items-start gap-2 text-[11px] text-gray-700">
+                <input
+                  type="checkbox"
+                  name="oneTime"
+                  defaultChecked={txn.isOneTime}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-bold">One-time — leave out of the cashflow baseline</span>
+                  <span className="block text-gray-500">
+                    A renovation, a vehicle, a lump-sum tax bill, a windfall. It still
+                    counts in the register and on the spending charts; it just stops
+                    next month being predicted from it.
+                  </span>
                 </span>
-              )}
+              </label>
+            </div>
+            <div className="col-span-2 flex items-center justify-end gap-3">
+              <span className="text-[11px] text-gray-500">
+                {autoNext
+                  ? neighbors.next
+                    ? `Saving moves on to ${neighbors.next.merchant}.`
+                    : "Last row — saving stays here."
+                  : "Saving closes this window."}
+              </span>
               <Button type="submit" disabled={saveFetcher.state !== "idle"}>
                 {saveFetcher.state !== "idle" ? "Saving…" : "Save"}
               </Button>

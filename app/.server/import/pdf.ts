@@ -132,7 +132,13 @@ export async function extractFromPdf(
                   kind: "closing",
                 },
               ]
-            : audited.period
+            : // Reached only when the text layer found a period but no summary
+              // figures — which is also the case in which `fillMissingBalances`
+              // injected nothing, since it reads those figures through the very
+              // same parse. So the entries mapped here are always the model's
+              // own, dated; an injected `date: null` cannot arrive in this
+              // branch. Keep the two readers on one function and it stays true.
+              audited.period
               ? merged.balances.map((balance) => ({
                   ...balance,
                   date:
@@ -399,10 +405,24 @@ function finalize(
     // rows from either — so it reconciles when the two figures agree and
     // reports a gap when they don't, which is the whole job. A day earlier and
     // those rows are stranded in that window instead, off by their own sum.
+    // An undated opening is placed from whatever the statement does show. When
+    // it printed a period, that start is the first day activity can post, so
+    // the anchor belongs the day before it — the same shift a dated opening
+    // gets below, and the only placement that lines up with the previous
+    // statement's closing anchor. BMO's HELOC statement is this case: it heads
+    // its activity table "FROM 06/19/2026 THROUGH 07/20/2026" but prints
+    // "Previous Balance:" with no date, and anchoring on the first row instead
+    // dated it 06/22 — harmless in a month that happens to open quiet, a
+    // spurious cross-statement gap the size of the first days' rows in any
+    // month that doesn't. Falling back to the first day of activity is for
+    // Amex, which prints no period at all; see the note below on why that day
+    // and not the one before it.
     const date =
       printed == null
         ? kind === "opening"
-          ? (txnDates[0] ?? null)
+          ? statementStart
+            ? addDays(statementStart, -1)
+            : (txnDates[0] ?? null)
           : periodEnd
         : kind === "opening" && periodStart && printed === periodStart
           ? addDays(printed, -1)

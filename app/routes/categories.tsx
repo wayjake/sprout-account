@@ -25,6 +25,7 @@ export async function loader(_: Route.LoaderArgs) {
       id: schema.categories.id,
       name: schema.categories.name,
       spendingClass: schema.categories.spendingClass,
+      defaultOneTime: schema.categories.defaultOneTime,
       isArchived: schema.categories.isArchived,
       sortOrder: schema.categories.sortOrder,
       transactionCount: sql<number>`(
@@ -63,6 +64,19 @@ export async function action({ request }: Route.ActionArgs) {
       .update(schema.categories)
       .set({ spendingClass })
       .where(eq(schema.categories.id, id));
+    return { ok: true };
+  }
+
+  if (intent === "set-one-time") {
+    const id = Number(form.get("id"));
+    const defaultOneTime = form.get("defaultOneTime") === "true";
+    await db
+      .update(schema.categories)
+      .set({ defaultOneTime })
+      .where(eq(schema.categories.id, id));
+    // Only a default for rows filed *after* this. Retagging what is already
+    // filed would silently rewrite months the household has already read, and
+    // the flag is a judgement about a payment, not about its category.
     return { ok: true };
   }
 
@@ -115,6 +129,26 @@ export default function Categories({ loaderData, actionData }: Route.ComponentPr
                 {c.transactionCount} transaction{c.transactionCount === 1 ? "" : "s"}
               </span>
               <ClassBadge spendingClass={c.spendingClass} />
+              <fetcher.Form method="post">
+                <input type="hidden" name="intent" value="set-one-time" />
+                <input type="hidden" name="id" value={c.id} />
+                <input
+                  type="hidden"
+                  name="defaultOneTime"
+                  value={String(!c.defaultOneTime)}
+                />
+                <label
+                  className="flex cursor-pointer items-center gap-1 text-[11px] text-gray-600"
+                  title="New rows filed here start flagged one-time, so they stay out of the cashflow baseline."
+                >
+                  <input
+                    type="checkbox"
+                    checked={c.defaultOneTime}
+                    onChange={(e) => fetcher.submit(e.currentTarget.form)}
+                  />
+                  one-time
+                </label>
+              </fetcher.Form>
               <fetcher.Form method="post">
                 <input type="hidden" name="intent" value="set-class" />
                 <input type="hidden" name="id" value={c.id} />

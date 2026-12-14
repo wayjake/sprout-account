@@ -40,6 +40,7 @@ export function BulkCategorizeWindow({
     updated?: number;
     remembered?: number;
     categoryName?: string;
+    isOneTime?: boolean;
     error?: string;
   }>();
   const [categoryId, setCategoryId] = useState<number | null>(null);
@@ -80,14 +81,32 @@ export function BulkCategorizeWindow({
     }
     if (appliedRef.current) return;
     appliedRef.current = true;
-    const { updated = 0, remembered = 0, categoryName } = fetcher.data;
+    const { updated = 0, remembered = 0, categoryName, isOneTime } = fetcher.data;
+    const n = `${updated} transaction${updated === 1 ? "" : "s"}`;
     onApplied(
-      `${updated} transaction${updated === 1 ? "" : "s"} filed as ${categoryName}` +
-        (remembered > 0
-          ? `, and remembered for ${remembered} merchant${remembered === 1 ? "" : "s"}.`
-          : "."),
+      isOneTime === undefined
+        ? `${n} filed as ${categoryName}` +
+            (remembered > 0
+              ? `, and remembered for ${remembered} merchant${remembered === 1 ? "" : "s"}.`
+              : ".")
+        : isOneTime
+          ? `${n} marked one-time and held out of the cashflow baseline.`
+          : `${n} returned to the cashflow baseline.`,
     );
   }, [fetcher.state, fetcher.data, onApplied]);
+
+  const markOneTime = (isOneTime: boolean) => {
+    if (rows.length === 0) return;
+    setAttempted(true);
+    fetcher.submit(
+      {
+        intent: "one-time",
+        ids: rows.map((r) => r.id).join(","),
+        oneTime: String(isOneTime),
+      },
+      { method: "post", action: "/api/transactions/bulk" },
+    );
+  };
 
   const apply = () => {
     if (categoryId == null || rows.length === 0) return;
@@ -282,7 +301,30 @@ export function BulkCategorizeWindow({
               </label>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-1">
+            {/* Filing and flagging are separate edits on the same selection:
+                a renovation's rows rarely share a category, and the flag says
+                nothing about which category is right. Both buttons act on the
+                selection as it stands, so neither needs a category picked. */}
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => markOneTime(true)}
+                disabled={busy}
+                title="Hold these out of the ongoing cashflow baseline — a renovation, a vehicle, a lump-sum bill."
+              >
+                Mark one-time
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => markOneTime(false)}
+                disabled={busy}
+                title="Put these back into the ongoing cashflow baseline."
+              >
+                Clear one-time
+              </Button>
+              <span className="flex-1" />
               <Button type="button" variant="secondary" onClick={onClose}>
                 Cancel
               </Button>

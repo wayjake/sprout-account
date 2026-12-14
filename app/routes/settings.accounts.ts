@@ -2,6 +2,7 @@ import { data } from "react-router";
 import { eq, sql } from "drizzle-orm";
 import { db, schema } from "~/.server/db";
 import { isAccountType, resolveAccountKind } from "~/lib/accounts";
+import { isStatementDay } from "~/lib/statement-schedule";
 import type { AccountKind, AccountType } from "~/db/schema";
 import type { PaneActionResult } from "~/lib/panes";
 import type { Route } from "./+types/settings.accounts";
@@ -23,9 +24,11 @@ interface AccountFields {
   accountType: AccountType;
   kind: AccountKind;
   lastFour: string | null;
+  statementDay: number | null;
+  statementDaySource: "user" | "observed" | null;
 }
 
-/** Name, institution, type, tracking mode and last four — shared by create and update. */
+/** Name, institution, type, tracking mode, last four and close day — shared by create and update. */
 function readFields(
   form: FormData,
 ): { ok: true; fields: AccountFields } | { ok: false; error: string } {
@@ -40,9 +43,47 @@ function readFields(
   if (lastFour && !/^\d{4}$/.test(lastFour)) {
     return { ok: false, error: "Last four digits must be exactly four numbers." };
   }
+  // Absent (a caller that has no such field — the bulk run creates accounts
+  // through this same action) and empty (cleared by hand) both mean "not set",
+  // and clearing it has to drop the source with it or the next import would
+  // find a `user` marker guarding nothing and never infer a day again.
+  const dayField = form.get("statementDay");
+  const statementDay = dayField == null || String(dayField).trim() === ""
+    ? null
+    : Number(dayField);
+  if (statementDay != null && !isStatementDay(statementDay)) {
+    return { ok: false, error: "A statement close day must be a day of the month." };
+  }
+
+  // Only a day somebody actually *changed* becomes theirs. The edit form posts
+  // every field on the account whether or not it was touched, so marking the
+  // day `user` on any save would mean renaming an account quietly pinned its
+  // inferred close day and stopped later statements correcting it. The form
+  // sends back what it rendered so an untouched day keeps the source it had.
+  const priorDay = String(form.get("statementDayWas") ?? "").trim();
+  const priorSource = form.get("statementDaySourceWas");
+  const untouched = priorDay === (statementDay == null ? "" : String(statementDay));
+  const statementDaySource =
+    statementDay == null
+      ? null
+      : untouched && (priorSource === "observed" || priorSource === "user")
+        ? priorSource
+        : "user";
+
   // Only loan types offer the choice; everything else is pinned by its type.
   const kind = resolveAccountKind(accountType, form.get("kind"));
-  return { ok: true, fields: { name, institution, accountType, kind, lastFour } };
+  return {
+    ok: true,
+    fields: {
+      name,
+      institution,
+      accountType,
+      kind,
+      lastFour,
+      statementDay,
+      statementDaySource,
+    },
+  };
 }
 
 export async function action({ request }: Route.ActionArgs) {

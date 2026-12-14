@@ -23,6 +23,39 @@
  *   checks summary that re-lists rows, and year-less M/D dates. AI-only
  *   extraction was off by $23,106.53 on this file. Exercises the columnar
  *   (bank) audit.
+ * - bmo-heloc-july-2026.pdf: a mortgage servicer's billing statement, which
+ *   breaks the reader three ways at once. Every amount prints unsigned, so a
+ *   payment is only a payment by its wording; each row prints its Transaction
+ *   Amount plus the five columns it was *allocated* across, and a payment
+ *   applied wholly to interest is printed a second time with the amount moved
+ *   into the Finance Charges column; and the cycle's interest is never a
+ *   transaction line at all, appearing only in the summary block. AI
+ *   extraction returned seven rows that missed the balance movement by
+ *   thousands — every payment sign-flipped, two counted twice, the interest
+ *   missing — and no prompt can fix the third of those. Exercises the
+ *   servicer audit and its bucket proof, and the placement of an undated
+ *   opening balance on a statement that does print a period.
+ * - bmo-heloc-august-2026.pdf: the same servicer, one month on, held by the
+ *   text layer rather than the layout. Its table cells arrive as a single run
+ *   with nothing between them, so the payment row's description reads
+ *   "PAYMENTLATE CHARGE" — the payment cell glued to the next column's
+ *   wording. The credit keywords were anchored at both ends, found no boundary
+ *   between the T and the L, and classified the payment as a charge against
+ *   a summary printing $0.00 of charges; the bucket proof declined, as it
+ *   should have, and the statement was held with the AI's own two rows, whose
+ *   net was nowhere near the month's small balance movement. Exercises the
+ *   bucket proof's tolerance of a glued description, and the cross-check of
+ *   the summary's finance charge against the periodic-rate table that
+ *   derives it.
+ * - amex-everyday-feb-2026.pdf: prints no statement period at all and dates its
+ *   "Previous Balance" nowhere, so the model had nothing to put in the opening
+ *   balance's date and dropped the entry outright. That statement then ties out
+ *   against nothing — the check below is gated on holding both ends — while its
+ *   first day's rows, undefended by the clamp that an opening anchor would have
+ *   supplied, land in the window belonging to the month before. A folder of
+ *   eight of these reported three periods out of balance with every statement
+ *   individually perfect. Exercises the undated-balance path and the text-layer
+ *   recovery in `fillMissingBalances`.
  *
  * accountType defaults to credit_card for a single file. Needs
  * OPENROUTER_API_KEY (and honours OPENROUTER_MODEL_PDF) from .env, which bun
@@ -39,6 +72,9 @@ import { formatCents } from "~/lib/money";
 const FIXTURES: { file: string; accountType: AccountType }[] = [
   { file: "apple-card-march-2026.pdf", accountType: "credit_card" },
   { file: "wells-fargo-checking-jan-2026.pdf", accountType: "checking" },
+  { file: "amex-everyday-feb-2026.pdf", accountType: "credit_card" },
+  { file: "bmo-heloc-july-2026.pdf", accountType: "line_of_credit" },
+  { file: "bmo-heloc-august-2026.pdf", accountType: "line_of_credit" },
 ];
 
 const args = process.argv.slice(2).filter((a) => a !== "--dump");
@@ -86,6 +122,18 @@ async function runOne(path: string, accountType: AccountType): Promise<boolean> 
   if (result.problems.length > 0) {
     console.log(`\nProblems:`);
     for (const p of result.problems) console.log(`  - ${p}`);
+  }
+
+  // A statement missing either end is the one failure `blocked` cannot report:
+  // the tie-out above needs both figures, so an extraction that dropped one
+  // sails through with nothing to disagree with it, and only reveals itself a
+  // month later when the period fails against the statement before it. Fail it
+  // here, or a regression that stops recovering an undated balance looks green.
+  if (!opening || !closing) {
+    console.log(
+      `\nUNCHECKABLE — no ${!opening ? "opening" : "closing"} balance, so nothing verifies these rows.\n`,
+    );
+    return false;
   }
 
   console.log(

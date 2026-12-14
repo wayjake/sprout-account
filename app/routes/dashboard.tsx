@@ -2,6 +2,7 @@ import { Form, Link } from "react-router";
 import {
   balanceTrends,
   incomeByMonth,
+  netSavingsByMonth,
   spendByMonthAndClass,
   topCategories,
 } from "~/.server/queries";
@@ -14,6 +15,7 @@ import {
 import { Card, CardHeader, ClassBadge, EmptyState, selectClass } from "~/components/ui";
 import { addMonths, formatMonth, monthEnd, monthOf, monthRange, monthStart, todayISO } from "~/lib/dates";
 import { formatCentsAbs } from "~/lib/money";
+import type { NetSavingsRow } from "~/.server/queries";
 import type { Route } from "./+types/dashboard";
 
 export function meta() {
@@ -33,11 +35,12 @@ export async function loader({ request }: Route.LoaderArgs) {
   const fromDate = monthStart(startMonth);
   const toDate = monthEnd(currentMonth);
 
-  const [spend, income, top, trends] = await Promise.all([
+  const [spend, income, top, trends, netSavings] = await Promise.all([
     spendByMonthAndClass(fromDate, toDate),
     incomeByMonth(fromDate, toDate),
     topCategories(fromDate, toDate),
     balanceTrends(),
+    netSavingsByMonth(fromDate, toDate),
   ]);
 
   const months = monthRange(startMonth, currentMonth);
@@ -65,11 +68,22 @@ export async function loader({ request }: Route.LoaderArgs) {
   const currentSpend =
     current.base + current.living + current.luxury + current.uncategorized;
 
+  // The baseline months worth averaging: a month still carrying unfiled rows
+  // would drag the average toward a number nobody can account for, so it is
+  // left out of the mean rather than quietly folded in.
+  const settled = netSavings.filter((m) => m.uncategorizedRows === 0);
+  const averageNetCents = settled.length
+    ? Math.round(settled.reduce((sum, m) => sum + m.netCents, 0) / settled.length)
+    : null;
+
   return {
     monthsBack,
     chartData,
     top,
     trends,
+    netSavings,
+    averageNetCents,
+    settledMonths: settled.length,
     currentMonth,
     summary: {
       spend: currentSpend,
@@ -122,6 +136,156 @@ function WorkflowStep({
   );
 }
 
+/**
+ * The ongoing-cashflow baseline: income minus consumption, with one-time rows
+ * and internal transfers held out of both sides.
+ *
+ * Every figure it cannot account for is printed next to the figure it would
+ * have distorted, rather than folded in or silently dropped. A month that is
+ * still half-unfiled has to *look* half-unfiled — the alternative is a
+ * confident number derived from a fifth of the ledger, which is worse than no
+ * number at all.
+ */
+function CashflowBaseline({
+  months,
+  averageNetCents,
+  settledMonths,
+}: {
+  months: NetSavingsRow[];
+  averageNetCents: number | null;
+  settledMonths: number;
+}) {
+  const signed = (cents: number) =>
+    `${cents < 0 ? "−" : "+"}${formatCentsAbs(cents)}`;
+  const unsettled = months.filter((m) => m.uncategorizedRows > 0);
+  const conflicted = months.filter((m) => m.negativeIncomeRows > 0);
+
+  return (
+    <Card>
+      <CardHeader title="📈 Ongoing Cashflow" />
+      <div className="grid grid-cols-2 gap-2 bg-ledger p-3 sm:grid-cols-3">
+        <LcdTile
+          label="Avg. monthly net savings"
+          value={averageNetCents == null ? "—" : signed(averageNetCents)}
+          color={
+            averageNetCents == null
+              ? "#8a8a8a"
+              : averageNetCents < 0
+                ? "#ff6a5c"
+                : "#5cff8a"
+          }
+        />
+        <LcdTile
+          label="Months fully filed"
+          value={`${settledMonths} of ${months.length}`}
+          color={settledMonths === months.length ? "#5cff8a" : "#ffd24a"}
+        />
+        <LcdTile
+          label="One-time, excluded"
+          value={formatCentsAbs(
+            months.reduce(
+              (sum, m) => sum + m.oneTimeConsumptionCents + m.oneTimeIncomeCents,
+              0,
+            ),
+          )}
+          color="#7ad4ff"
+        />
+      </div>
+
+      {averageNetCents == null && (
+        <p className="border-t border-primary-100 px-4 py-2 text-[11px] text-gray-600">
+          No month in this range is fully categorized yet, so there is no baseline
+          to average. File the remaining rows and this fills in.
+        </p>
+      )}
+
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[560px] text-right text-xs tabular-nums">
+          <thead>
+            <tr className="border-b border-primary-100 text-[10px] uppercase tracking-wide text-gray-500">
+              <th className="px-3 py-1.5 text-left font-bold">Month</th>
+              <th className="px-3 py-1.5 font-bold">Income</th>
+              <th className="px-3 py-1.5 font-bold">Consumption</th>
+              <th className="px-3 py-1.5 font-bold">Net savings</th>
+              <th className="px-3 py-1.5 font-bold">One-time</th>
+              <th className="px-3 py-1.5 font-bold">Not yet filed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {months.map((m) => {
+              const oneTime = m.oneTimeConsumptionCents + m.oneTimeIncomeCents;
+              return (
+                <tr key={m.month} className="border-b border-primary-50 last:border-0">
+                  <td className="px-3 py-1.5 text-left font-medium text-gray-900">
+                    {formatMonth(m.month)}
+                  </td>
+                  <td className="px-3 py-1.5 text-gray-700">
+                    {formatCentsAbs(m.incomeCents)}
+                  </td>
+                  <td className="px-3 py-1.5 text-gray-700">
+                    {formatCentsAbs(m.consumptionCents)}
+                  </td>
+                  <td
+                    className={`px-3 py-1.5 font-bold ${
+                      m.netCents < 0 ? "text-red-700" : "text-green-800"
+                    }`}
+                  >
+                    {signed(m.netCents)}
+                  </td>
+                  <td className="px-3 py-1.5 text-gray-500">
+                    {oneTime ? formatCentsAbs(oneTime) : "—"}
+                  </td>
+                  <td className="px-3 py-1.5">
+                    {m.uncategorizedRows ? (
+                      <Link
+                        to={`/transactions?category=none&from=${monthStart(m.month)}&to=${monthEnd(m.month)}`}
+                        className="text-amber-700 underline hover:text-amber-900"
+                      >
+                        {m.uncategorizedRows} row{m.uncategorizedRows === 1 ? "" : "s"}
+                      </Link>
+                    ) : (
+                      <span className="text-gray-400">—</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {(unsettled.length > 0 || conflicted.length > 0) && (
+        <div className="space-y-1 border-t border-primary-100 px-4 py-2 text-[11px] text-gray-600">
+          {unsettled.length > 0 && (
+            <p>
+              <span className="font-bold text-amber-700">Incomplete.</span>{" "}
+              {unsettled.length} of {months.length} months still hold unfiled rows.
+              Those rows are counted nowhere above — not as income, not as
+              consumption — so the net savings shown for them is only the part of
+              the month that has been filed.
+            </p>
+          )}
+          {conflicted.length > 0 && (
+            <p>
+              <span className="font-bold text-red-700">Money leaving under an
+              income heading.</span>{" "}
+              {conflicted.reduce((n, m) => n + m.negativeIncomeRows, 0)} rows —{" "}
+              {formatCentsAbs(
+                conflicted.reduce((n, m) => n + m.negativeIncomeCents, 0),
+              )}{" "}
+              — are outflows filed in an income category, which can only be a
+              misfiling. They subtract from income above instead of appearing as
+              spending, so they make a month look poorer rather than showing up
+              anywhere you would look for them. (A refund in a spending category
+              is the ordinary case and simply nets off; it is not counted here.)
+            </p>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 /** Glorious LCD readout, straight off a '99 desk calculator. */
 function LcdTile({
   label,
@@ -151,7 +315,17 @@ function LcdTile({
 }
 
 export default function Dashboard({ loaderData }: Route.ComponentProps) {
-  const { monthsBack, chartData, top, trends, currentMonth, summary } = loaderData;
+  const {
+    monthsBack,
+    chartData,
+    top,
+    trends,
+    netSavings,
+    averageNetCents,
+    settledMonths,
+    currentMonth,
+    summary,
+  } = loaderData;
   const hasAnySpend = chartData.some(
     (m) => m.base + m.living + m.luxury + m.uncategorized + m.income > 0,
   );
@@ -247,6 +421,12 @@ export default function Dashboard({ loaderData }: Route.ComponentProps) {
           />
         </div>
       </Card>
+
+      <CashflowBaseline
+        months={netSavings}
+        averageNetCents={averageNetCents}
+        settledMonths={settledMonths}
+      />
 
       <Card>
         <CardHeader title="📊 Spending by class, month by month" />

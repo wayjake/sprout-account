@@ -22,8 +22,59 @@ const MERCHANT_KEY_MAX = 80;
  * Normalize a raw statement description into a stable merchant key.
  * Pure function — used for merchant memory lookup.
  */
+/**
+ * Greek capitals that are visually identical to Latin ones. Apple Card writes
+ * Amazon's descriptor as "\u0391\u039C\u0391\u0396\u039F\u039D \u039C\u039ATPLACE" — Greek alpha, mu, zeta, omicron,
+ * nu, kappa — so the `AMAZON` test below never fired and the punctuation strip
+ * ate the letters outright, leaving keys like `TPL TERRY AVE N SEATTLE WA USA`.
+ * Measured on this ledger: 403 rows across 8 keys that should all have been one.
+ *
+ * It also silently broke Amazon order matching, which finds its rows with
+ * `like '%AMAZON%'`.
+ *
+ * Cyrillic look-alikes are folded too. None appear in the ledger today, but
+ * they are the same trick from the other alphabet and cost nothing to cover.
+ */
+const HOMOGLYPHS: Record<string, string> = {
+  // Greek
+  "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H", "\u0399": "I",
+  "\u039A": "K", "\u039C": "M", "\u039D": "N", "\u039F": "O", "\u03A1": "P", "\u03A4": "T",
+  "\u03A5": "Y", "\u03A7": "X",
+  // Cyrillic
+  "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041A": "K", "\u041C": "M", "\u041D": "H",
+  "\u041E": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T", "\u0423": "Y", "\u0425": "X",
+};
+
 export function normalizeMerchant(description: string): string {
   let s = description.toUpperCase().trim();
+
+  // Fold look-alike letters before anything reads the text as words.
+  s = s.replace(/[^\x00-\x7F]/g, (ch) => HOMOGLYPHS[ch] ?? ch);
+
+  /*
+   * Apple Card prints its cashback rate and a return marker after the address:
+   * "\u2026 BURBANK 91505 CA USA 2%", "\u2026 PHILADELPHIA 19112 PA USA (RETURN)".
+   * Both have to go before the punctuation strip below, or the `%` is removed
+   * and the bare digit survives as part of the key — which split 106 keys off
+   * their own twins, 64 of them from a key that was otherwise character-for-
+   * character identical.
+   *
+   * A return keys to the merchant it came from on purpose: the refund and the
+   * purchase are the same merchant, and the sign already says which is which.
+   */
+  let trimmed = true;
+  while (trimmed) {
+    trimmed = false;
+    // The sign is not decoration: "Daily Cash Adjustment -1%" is a clawback of
+    // cashback already paid, and without the `-?` it keeps a bare 1 and splits
+    // off its own twin.
+    for (const re of [/\s*\(RETURN\)\s*$/, /\s+-?\d+(?:\.\d+)?%\s*$/]) {
+      if (re.test(s)) {
+        s = s.replace(re, "");
+        trimmed = true;
+      }
+    }
+  }
 
   // Processor / channel prefixes
   const prefixes = [
@@ -112,6 +163,35 @@ type GuardCategory = Pick<
  * rather than let an income category stand, or `undefined` when the guard has
  * no opinion and the caller's own choice should win.
  */
+/**
+ * A negative amount can never take an income-class category. Money leaving the
+ * household is not income, whatever the description looks like.
+ *
+ * **Deliberately one-directional.** The mirror case — a *positive* amount in a
+ * spending category — is an ordinary refund and must stay allowed: of the ten
+ * such rows in this ledger, eight are Amazon returns keyed to the merchant they
+ * came back from, and blocking them would leave real refunds uncategorized and
+ * overstate spending. Only the income direction is unambiguously wrong.
+ *
+ * This is the gap `guardLiabilityCredit` cannot cover: that rule is scoped to
+ * credits on *debt* accounts, so it never sees a six-figure tax payment filed as
+ * income out of checking — which is exactly how that happened.
+ *
+ * Like the other guard it runs ahead of the memory and AI passes only. A choice
+ * made by hand (the transaction window, the register's bulk window) wins, on
+ * the same reasoning that exempts those paths from `guardLiabilityCredit`.
+ */
+export function blocksNegativeIncome(
+  amountCents: number,
+  proposedCategoryId: number | null,
+  categories: GuardCategory[],
+): boolean {
+  if (amountCents >= 0 || proposedCategoryId == null) return false;
+  return (
+    categories.find((c) => c.id === proposedCategoryId)?.spendingClass === "income"
+  );
+}
+
 export function guardLiabilityCredit(
   txn: { amountCents: number; description: string },
   accountType: schema.AccountType,
@@ -218,9 +298,11 @@ const AssignmentsSchema = z.object({
       /**
        * The balance-only account this row's money went to or came from, when
        * it is one of the listed ones. Null for everything else — which is
-       * almost every row.
+       * almost every row. Nullable but never optional: strict JSON-schema mode
+       * requires every property, so an optional field is a 400 from the
+       * provider rather than a field the model may omit.
        */
-      transferAccountId: z.number().nullable().optional(),
+      transferAccountId: z.number().nullable(),
       confidence: z.number(),
     }),
   ),
@@ -288,6 +370,18 @@ export async function categorizeTransactions(
   const allCategories = await db.select().from(schema.categories);
   const categories = allCategories.filter((c) => !c.isArchived);
 
+  /**
+   * The category's one-time default, applied as rows are filed.
+   *
+   * Only ever *raises* the flag. A pass may set one-time from the category's
+   * default; it must never clear one, because the only way a row carries the
+   * flag already is that somebody set it by hand, and an automatic pass has
+   * nothing to say about that judgement.
+   */
+  const oneTimeDefault = new Map(allCategories.map((c) => [c.id, c.defaultOneTime]));
+  const seedOneTime = (categoryId: number) =>
+    oneTimeDefault.get(categoryId) ? { isOneTime: true as const } : {};
+
   // Pass 1: rules and merchant memory — free, no network
   const memory = await loadMemory();
   const unresolved: typeof targets = [];
@@ -296,7 +390,7 @@ export async function categorizeTransactions(
     if (forced != null) {
       await db
         .update(t)
-        .set({ categoryId: forced, categorySource: "auto" })
+        .set({ categoryId: forced, categorySource: "auto", ...seedOneTime(forced) })
         .where(eq(t.id, txn.id));
       stats.fromRule++;
       continue;
@@ -310,14 +404,19 @@ export async function categorizeTransactions(
     // A remembered income category on a card credit is the bug this guards
     // against — leave it uncategorized rather than trust stale memory.
     if (
-      guardLiabilityCredit(txn, txn.accountType, hit.categoryId, allCategories) === null
+      guardLiabilityCredit(txn, txn.accountType, hit.categoryId, allCategories) === null ||
+      blocksNegativeIncome(txn.amountCents, hit.categoryId, allCategories)
     ) {
       stats.blocked++;
       continue;
     }
     await db
       .update(t)
-      .set({ categoryId: hit.categoryId, categorySource: "memory" })
+      .set({
+        categoryId: hit.categoryId,
+        categorySource: "memory",
+        ...seedOneTime(hit.categoryId),
+      })
       .where(eq(t.id, txn.id));
     stats.fromMemory++;
   }
@@ -426,14 +525,19 @@ ${categoryList}`,
       // Reject an income category on a credit-card credit outright, and keep
       // it out of merchant memory so the mistake cannot be replayed for free.
       if (
-        guardLiabilityCredit(txn, txn.accountType, a.categoryId, allCategories) === null
+        guardLiabilityCredit(txn, txn.accountType, a.categoryId, allCategories) === null ||
+        blocksNegativeIncome(txn.amountCents, a.categoryId, allCategories)
       ) {
         stats.blocked++;
         continue;
       }
       await db
         .update(t)
-        .set({ categoryId: a.categoryId, categorySource: "ai" })
+        .set({
+          categoryId: a.categoryId,
+          categorySource: "ai",
+          ...seedOneTime(a.categoryId),
+        })
         .where(eq(t.id, txn.id));
       await recordAiChoice(txn.merchant, a.categoryId);
       stats.fromAi++;

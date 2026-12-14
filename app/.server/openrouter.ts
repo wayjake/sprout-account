@@ -111,6 +111,30 @@ function extractJson(content: string): string {
 }
 
 /**
+ * Strict JSON-schema mode (OpenAI's, and what OpenRouter forwards) demands that
+ * every object list *all* of its properties in `required` — an optional field
+ * is rejected with a 400 before the model ever runs, not treated as a field the
+ * model may omit. `z.toJSONSchema` omits optional keys from `required`, so a
+ * `.optional()` anywhere in a request schema is a hard failure at call time
+ * rather than a type error at build time. Widen `required` to every property so
+ * that mistake degrades into "the model must answer this field" instead. Say a
+ * field is absent with `.nullable()`, never `.optional()`.
+ */
+function requireAllProperties(node: unknown): void {
+  if (Array.isArray(node)) {
+    for (const item of node) requireAllProperties(item);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const props = obj.properties;
+  if (obj.type === "object" && props && typeof props === "object") {
+    obj.required = Object.keys(props as Record<string, unknown>);
+  }
+  for (const value of Object.values(obj)) requireAllProperties(value);
+}
+
+/**
  * Call OpenRouter chat completions with a strict JSON schema response format,
  * validate with zod, and retry once with the validation error appended.
  */
@@ -123,6 +147,7 @@ export async function chatJSON<T>({
 }: ChatJSONOptions<T>): Promise<T> {
   const resolvedModel = model ?? process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini";
   const jsonSchema = z.toJSONSchema(schema);
+  requireAllProperties(jsonSchema);
   const messages: { role: string; content: string | ContentPart[] }[] = [
     { role: "system", content: system },
     { role: "user", content: user },

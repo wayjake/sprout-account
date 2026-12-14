@@ -14,6 +14,7 @@ import type { Route } from "./+types/api.transactions-bulk";
  * doesn't drag the pane loader along with it.
  *
  * POST intent=categorize ids=1,2,3 categoryId=7 [remember=on]
+ * POST intent=one-time   ids=1,2,3 oneTime=true|false
  *
  * Deliberately *not* guarded by `guardLiabilityCredit`: that rule exists to stop
  * the memory and AI passes from filing a credit on a debt as income. A choice
@@ -22,7 +23,7 @@ import type { Route } from "./+types/api.transactions-bulk";
 export async function action({ request }: Route.ActionArgs) {
   const form = await request.formData();
   const intent = String(form.get("intent") ?? "");
-  if (intent !== "categorize") {
+  if (intent !== "categorize" && intent !== "one-time") {
     return data({ error: "Unknown intent" }, { status: 400 });
   }
 
@@ -34,6 +35,20 @@ export async function action({ request }: Route.ActionArgs) {
     return data({ error: "No transactions selected." }, { status: 400 });
   }
 
+  // Flagging a selection one-time is its own edit, not part of filing it: the
+  // eleven rows of a renovation are the case this exists for, and they are
+  // found by selecting them in the register, not by sharing a category.
+  // Unlike the automatic passes this *can* clear the flag — it is a hand edit.
+  if (intent === "one-time") {
+    const isOneTime = String(form.get("oneTime")) === "true";
+    const flagged = await db
+      .update(schema.transactions)
+      .set({ isOneTime })
+      .where(inArray(schema.transactions.id, ids))
+      .returning({ id: schema.transactions.id });
+    return { ok: true as const, updated: flagged.length, isOneTime };
+  }
+
   const categoryId = Number(String(form.get("categoryId") ?? ""));
   if (!Number.isInteger(categoryId) || categoryId <= 0) {
     return data({ error: "Pick a category first." }, { status: 400 });
@@ -42,7 +57,11 @@ export async function action({ request }: Route.ActionArgs) {
 
   const t = schema.transactions;
   const [category] = await db
-    .select({ id: schema.categories.id, name: schema.categories.name })
+    .select({
+      id: schema.categories.id,
+      name: schema.categories.name,
+      defaultOneTime: schema.categories.defaultOneTime,
+    })
     .from(schema.categories)
     .where(eq(schema.categories.id, categoryId))
     .limit(1);
@@ -68,7 +87,15 @@ export async function action({ request }: Route.ActionArgs) {
   // network round trip, so a per-row loop would be one per row.
   await db
     .update(t)
-    .set({ categoryId, categorySource: "user" })
+    // The category's one-time default only ever *raises* the flag here, exactly
+    // as in `categorize.ts`: filing a row into `Home Upgrades & Repairs` can
+    // mark it one-time, but filing one into `Groceries` must not clear a flag
+    // somebody set by hand on a row that happened to be miscategorized.
+    .set({
+      categoryId,
+      categorySource: "user",
+      ...(category.defaultOneTime ? { isOneTime: true as const } : {}),
+    })
     .where(
       inArray(
         t.id,

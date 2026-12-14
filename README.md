@@ -67,6 +67,25 @@ back to a header-name heuristic and categorization uses merchant memory only.
   balances printed on it, or whose closing balance contradicts one already on
   file, is held back for you to look at on the Monthly Reconcile screen rather
   than committed.
+- **Importing from Claude Code** (MCP): the bulk import is also exposed as MCP
+  tools at `/mcp` on the running app, and `.mcp.json` registers it for Claude
+  Code in this folder. Ask which statements are outstanding, then point Claude at
+  a folder of statements or at specific files ("import the PDFs in
+  ~/Statements/2026-11"). Every PDF under a folder gets an AI read, so don't point
+  it at all of Downloads. Claude starts the run, steps it, and brings any
+  question back to you, such as which account a statement belongs to. You can
+  watch the same run live at the link it gives you. The app has to be running:
+  `npm run service:install` runs the production build as an always-on macOS
+  LaunchAgent on `http://127.0.0.1:4580`, which is where `.mcp.json` points
+  (`npm run service:restart` after pulling changes, `service:uninstall` to
+  remove it, logs in `~/Library/Logs/sprout-account.log`). To aim Claude at a
+  dev server instead, start it with `SPROUT_MCP_PORT=<port> claude`. Set
+  `SPROUT_STATEMENT_INBOX` in `.env` to the folder your statements download into
+  and Claude looks there first. `/mcp__sprout-account__import-new-statements`
+  runs the whole flow in one go: what's missing, import, see it through, report.
+  Tools:
+  `statements_outstanding`, `list_accounts`, `import_statements`,
+  `continue_import`, `import_status`, `answer_question`, `retry_file`.
 - **Transfers to accounts you don't itemize**: a mortgage payment or a 401k
   contribution has no opposite row to pair with, so it names the far *account*
   instead. Those are now found for you when the description names the account and

@@ -26,3 +26,13 @@
 # numbers — and this repository is public. They stay on the machine that owns
 # them; see scripts/test-extraction.ts for the names it expects.
 /scripts/fixtures/*.pdf
+
+# `test:extraction --dump` writes its JSON beside the cwd, and that JSON holds
+# everything the statement did — account number, holder, address, every row.
+# Same reason as the fixtures above.
+*.extraction.json
+
+# Household analysis notes — real income, balances, account structure and the
+# family's own numbers. Same reason as the fixtures above: this repository is
+# public. `*.local.md` is the marker; keep such notes on the machine that owns them.
+*.local.md

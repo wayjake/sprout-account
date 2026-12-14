@@ -112,6 +112,21 @@ const centsOf = (s: string) => {
 };
 const asAmount = (cents: number) => (cents / 100).toFixed(2);
 
+/** `("6", "19", "2026")` -> `"2026-06-19"`, or null if that is not a real day. */
+function isoFromMdy(month: string, day: string, year: string): string | null {
+  const iso = `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  if (
+    Number.isNaN(parsed.valueOf()) ||
+    parsed.getUTCFullYear() !== Number(year) ||
+    parsed.getUTCMonth() + 1 !== Number(month) ||
+    parsed.getUTCDate() !== Number(day)
+  ) {
+    return null;
+  }
+  return iso;
+}
+
 /**
  * Parse the statement's transaction lines out of its text layer and return
  * them only if they account for the printed balance movement exactly.
@@ -124,6 +139,12 @@ const asAmount = (cents: number) => (cents / 100).toFixed(2);
  *   return earns exactly one. `expectedCents` and the returned amounts are in
  *   the statement's own printed terms — the caller owns the translation to
  *   household signs, exactly as it does for the AI's rows.
+ *
+ * - **Servicer** (mortgage/HELOC billing statements): tried when the signed
+ *   reader declines. Unsigned amounts in a six-column allocation table that
+ *   reprints a payment as its own allocation, and a finance charge that is
+ *   never a line at all. Proved bucket-by-bucket against the summary block —
+ *   see `auditServicer`.
  *
  * - **Columnar** (bank statements): every amount prints unsigned and the sign
  *   is geometry — which header (Deposits/Additions, Withdrawals/Subtractions)
@@ -151,9 +172,13 @@ export async function auditTransactionsFromText(
     ? centsOf(printedBalances.closing) - centsOf(printedBalances.opening)
     : expectedCents;
   if (expected == null) return null;
+  // Both liability readers are all-or-nothing, so trying the second when the
+  // first declines costs nothing and needs no new `layout` value — the caller
+  // picks by account type and has no way to know a servicer statement arrived.
   const transactions =
     opts.layout === "signed"
-      ? auditSigned(pages, expected, printedPeriod ?? opts.period)
+      ? (auditSigned(pages, expected, printedPeriod ?? opts.period) ??
+        auditServicer(pages, expected, printedPeriod ?? opts.period))
       : auditColumnar(pages, expected, opts.period);
   if (!transactions) return null;
   return { transactions, period: printedPeriod, balances: printedBalances };
@@ -192,11 +217,13 @@ function statementBalancesFromText(
 ): { opening: string; closing: string } | null {
   const lines = pages.flatMap((page) => page.map(joinLine));
   const money = `(${MONEY.source})`;
+  // The colon is optional because issuers disagree: a card prints "Previous
+  // Balance $1,234.56", a mortgage servicer "Previous Balance: $123,456.78".
   const opening = lines
-    .map((line) => line.match(new RegExp(`\\bprevious balance\\s+${money}`, "i")))
+    .map((line) => line.match(new RegExp(`\\bprevious balance\\b:?\\s+${money}`, "i")))
     .find(Boolean)?.[1];
   const closing = lines
-    .map((line) => line.match(new RegExp(`(?:^|\\s)=?\\s*new balance\\s+${money}`, "i")))
+    .map((line) => line.match(new RegExp(`(?:^|\\s)=?\\s*new balance\\b:?\\s+${money}`, "i")))
     .find(Boolean)?.[1];
   if (!opening || !closing) return null;
   return { opening: asAmount(centsOf(opening)), closing: asAmount(centsOf(closing)) };
@@ -211,6 +238,23 @@ function statementPeriodFromText(
   pages: TextItem[][][],
 ): { start: string; end: string } | null {
   const lines = pages.flatMap((page) => page.map(joinLine));
+
+  // A mortgage/HELOC servicer prints the cycle only as the heading of its
+  // activity table ("TRANSACTION ACTIVITY FROM 06/19/2026 THROUGH 07/20/2026")
+  // and nowhere else on the page, so this is the only reader that can see it.
+  const span = lines
+    .map((line) =>
+      line.match(
+        /transaction activity from\s+(\d{1,2})\/(\d{1,2})\/(\d{4})\s+through\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/i,
+      ),
+    )
+    .find(Boolean);
+  if (span) {
+    const start = isoFromMdy(span[1], span[2], span[3]);
+    const end = isoFromMdy(span[4], span[5], span[6]);
+    if (start && end && start <= end) return { start, end };
+  }
+
   const closingLine = lines.find((line) => /statement closing date/i.test(line));
   const cycleLine = lines.find((line) => /days in billing cycle/i.test(line));
   const closing = closingLine?.match(
@@ -353,6 +397,232 @@ function auditSigned(
     }
   }
   return null;
+}
+
+/**
+ * The activity table of a mortgage/HELOC servicer statement, proved against the
+ * summary block that heads the same page.
+ *
+ * This layout defeats both readers above and the AI besides, in three ways at
+ * once. Every figure prints unsigned, so direction lives in the description
+ * ("PAYMENT", "LATE CHARGE") rather than on the page. Each row prints six money
+ * columns — Transaction Amount, then how that amount was *allocated* across
+ * Principal / Finance Charges / Escrow / Fees / Other — and a payment applied
+ * wholly to interest is printed twice, once with the amount in the Transaction
+ * column and again with it in the Finance Charges column and the Transaction
+ * column zeroed. Those echoes are not transactions; taking them for rows
+ * double-counts the payment. And the cycle's interest is never a line at all:
+ * `(+)Finance Charges` appears only in the summary, so no reading of the table
+ * alone can ever tie out. Measured on one BMO HELOC statement, AI extraction
+ * produced seven rows whose net was off from the balance movement by thousands
+ * of dollars — every payment sign-flipped, two of them counted twice, and the
+ * whole cycle's interest missing.
+ *
+ * What makes the guessing safe is that the summary states the answer in three
+ * parts, not one:
+ *
+ *     Previous Balance + Advances/Charges/Fees + Finance Charges
+ *       - Payments/Credits = New Balance
+ *
+ * So the rows are classified by description and then *proved a bucket at a
+ * time* — charges must total the printed charges, payments the printed
+ * payments — before the usual net check runs at all. A net-only test would let
+ * two compensating misreadings cancel, which is exactly the risk when the
+ * direction of a row is inferred from its wording. The interest row is read off
+ * its own labelled summary line and cross-checked against the periodic-rate
+ * table that derives it, never taken as the residual needed to make the sum
+ * work: a residual row would make the tie-out circular and this function would
+ * cease to prove anything.
+ *
+ * Amounts come back in the statement's printed amount-owed terms, like
+ * `auditSigned` — charges positive, payments negative — for `finalize` to flip.
+ */
+
+/** Transaction Amount, then the five allocation columns it is split across. */
+const SERVICER_COLUMNS = 6;
+
+/**
+ * Rows whose wording means money came *off* what is owed.
+ *
+ * This is the parser's extension point, and it is fitted to a thin sample —
+ * four payments and one fee on one month of one statement. A draw described as
+ * "CREDIT LINE ADVANCE", or a bounced "PAYMENT REVERSAL", classifies backwards
+ * here, and draws are the whole point of a line of credit, so this will happen.
+ * The bucket proof is what makes that safe: a misclassified row puts the
+ * charges and payments totals out against the summary, the audit declines, and
+ * the statement is held with the AI's own result rather than filed wrong. So a
+ * newly-held servicer statement is a missing keyword to add, not a broken
+ * parser — check the two bucket totals against the summary block first.
+ *
+ * The keyword is anchored at its start only, never at its end. A servicer's
+ * table cells reach the text layer as one run with no separator between them,
+ * so a row's description arrives as "PAYMENTLATE CHARGE" — the payment cell
+ * and the next column's wording glued together. A trailing `\b` finds no
+ * boundary between the T and the L, so the payment read as a *charge* where the
+ * summary printed charges of $0.00 and a payment of that exact amount; the
+ * bucket proof did its job and declined, and a HELOC statement that is
+ * perfectly legible was held every month. Leaving the end unanchored costs
+ * nothing that matters: it only ever adds glued and suffixed forms of words
+ * already listed, and any that classifies wrongly still has to get past the
+ * two bucket totals.
+ */
+const SERVICER_CREDIT = /\b(payment|credit|refund|reversal|waiver|rebate)/i;
+
+function auditServicer(
+  pages: TextItem[][][],
+  expectedCents: number,
+  period?: { start: string | null; end: string | null } | null,
+): AuditedRow[] | null {
+  const summary = servicerSummary(pages);
+  if (!summary) return null;
+
+  const moneyToken = new RegExp(`^${MONEY.source}$`);
+  const dateToken = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+
+  type Row = { date: string; description: string; cents: number };
+  const rows: Row[] = [];
+  let inActivity = false;
+
+  for (const page of pages) {
+    for (const items of page) {
+      const line = joinLine(items);
+      // "Transaction Activity … continues on second page" is a footer, not a
+      // heading, hence `from`; the column header re-opens the table where it
+      // carries on across a page break.
+      if (/^transaction activity from\b/i.test(line) || /^line\s+process\s+description\b/i.test(line)) {
+        inActivity = true;
+        continue;
+      }
+      if (/^finance charges?\b.*periodic rates\b/i.test(line) || /^important messages\b/i.test(line)) {
+        inActivity = false;
+        continue;
+      }
+      if (!inActivity) continue;
+
+      // Test each item on its own, anchored: an unanchored scan of the joined
+      // line would find "0.02" inside the periodic table's "0.021233%".
+      const amounts = items.filter((i) => moneyToken.test(i.str.trim()));
+      if (amounts.length !== SERVICER_COLUMNS) continue;
+      const dateIndex = items.findIndex((i) => dateToken.test(i.str.trim()));
+      if (dateIndex < 0) continue;
+      const [, month, day, year] = items[dateIndex].str.trim().match(dateToken)!;
+      const date = isoFromMdy(month, day, year);
+      if (!date) continue;
+
+      // Items are x-sorted, so the six figures arrive in column order and the
+      // description is whatever sits between the process date and the first.
+      const [transaction, , , , fees] = amounts.map((i) => Math.abs(centsOf(i.str.trim())));
+      const description = items
+        .slice(dateIndex + 1, items.indexOf(amounts[0]))
+        .map((i) => i.str)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      // A row carrying no Transaction Amount is either a fee (which prints in
+      // the Fees column only) or the allocation echo of the row above it.
+      const magnitude = transaction !== 0 ? transaction : fees;
+      if (magnitude === 0) continue;
+      rows.push({
+        date,
+        description,
+        cents: SERVICER_CREDIT.test(description) ? -magnitude : magnitude,
+      });
+    }
+  }
+  if (rows.length === 0) return null;
+
+  // The bucket proof. Each side must match the summary line that names it, so
+  // a misread direction cannot be hidden by an equal error on the other side.
+  const charged = rows.reduce((n, r) => (r.cents > 0 ? n + r.cents : n), 0);
+  const paid = rows.reduce((n, r) => (r.cents < 0 ? n - r.cents : n), 0);
+  if (charged !== summary.charges || paid !== summary.payments) return null;
+
+  if (summary.finance !== 0) {
+    // Read off `(+)Finance Charges`, and only accepted if the daily periodic
+    // rate table that produces it agrees to the cent.
+    const periodic = periodicFinanceCharges(pages);
+    if (periodic != null && periodic !== summary.finance) return null;
+    const date = period?.end ?? rows.map((r) => r.date).sort().at(-1);
+    if (!date) return null;
+    rows.push({ date, description: "FINANCE CHARGE", cents: summary.finance });
+  }
+
+  const net = rows.reduce((n, r) => n + r.cents, 0);
+  if (net !== expectedCents) return null;
+  return rows.map((r) => ({ date: r.date, description: r.description, amount: asAmount(r.cents) }));
+}
+
+/**
+ * The five figures of the servicer summary block, returned only when its own
+ * arithmetic closes — which is what licenses everything else read off it.
+ * Buckets come back as magnitudes: their direction is printed in the label
+ * ("(+)", "(-)"), not on the figure.
+ */
+function servicerSummary(pages: TextItem[][][]): {
+  charges: number;
+  finance: number;
+  payments: number;
+} | null {
+  const moneyToken = new RegExp(`^${MONEY.source}$`);
+  const labels: [string, RegExp][] = [
+    ["previous", /^previous balance\b/i],
+    ["charges", /^\(\+\)\s*advances\b/i],
+    ["finance", /^\(\+\)\s*finance charges\b/i],
+    ["payments", /^\(-\)\s*payments\b/i],
+    ["closing", /^new balance\b/i],
+  ];
+  const found = new Map<string, number>();
+  for (const page of pages) {
+    for (const items of page) {
+      const line = joinLine(items);
+      for (const [key, re] of labels) {
+        if (found.has(key) || !re.test(line)) continue;
+        // The label can wrap ("(+)Advances,Charges,and Fees since last"), so
+        // take the last figure on the line rather than the first.
+        const amounts = items.filter((i) => moneyToken.test(i.str.trim()));
+        if (amounts.length > 0) found.set(key, centsOf(amounts[amounts.length - 1].str.trim()));
+      }
+    }
+  }
+  if (labels.some(([key]) => !found.has(key))) return null;
+
+  // Balances keep their printed sign (an overpaid line of credit really can
+  // carry a credit balance); the three buckets are magnitudes.
+  const previous = found.get("previous")!;
+  const closing = found.get("closing")!;
+  const charges = Math.abs(found.get("charges")!);
+  const finance = Math.abs(found.get("finance")!);
+  const payments = Math.abs(found.get("payments")!);
+  if (previous + charges + finance - payments !== closing) return null;
+  return { charges, finance, payments };
+}
+
+/**
+ * The finance charge the statement derives from its daily periodic rates, as a
+ * second witness to the summary figure. Null when the table is absent or
+ * unreadable — the cross-check is then simply unavailable, not failed.
+ */
+function periodicFinanceCharges(pages: TextItem[][][]): number | null {
+  const moneyToken = new RegExp(`^${MONEY.source}$`);
+  const dateToken = /^\d{1,2}\/\d{1,2}\/\d{4}$/;
+  let total: number | null = null;
+  for (const page of pages) {
+    for (const items of page) {
+      const amounts = items.filter((i) => moneyToken.test(i.str.trim()));
+      const line = joinLine(items);
+      // A rate row by its shape: a daily balance and a charge, the two dates
+      // spanning the sub-period, and the periodic rate that ties them.
+      const isRateRow =
+        amounts.length === 2 &&
+        items.filter((i) => dateToken.test(i.str.trim())).length === 2 &&
+        items.some((i) => /^\d+\.\d+%$/.test(i.str.trim()));
+      const isAdjustment = /^interest adjustment\b/i.test(line) && amounts.length === 1;
+      if (!isRateRow && !isAdjustment) continue;
+      total = (total ?? 0) + centsOf(amounts[amounts.length - 1].str.trim());
+    }
+  }
+  return total;
 }
 
 function auditColumnar(

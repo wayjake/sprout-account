@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sprout-account": {
+      "type": "http",
+      "url": "http://localhost:${SPROUT_MCP_PORT:-4580}/mcp"
+    }
+  }
+}

@@ -10,6 +10,7 @@ import {
   normalizeMerchant,
 } from "~/.server/categorize";
 import { autoLinkAccountTransfers, autoLinkTransfers } from "~/.server/transfers";
+import { refreshObservedStatementDay } from "~/.server/statements";
 import type { PendingRows } from "~/.server/balances";
 import { accountLabel } from "~/lib/accounts";
 import { addDays, daysBetween } from "~/lib/dates";
@@ -298,6 +299,59 @@ async function buildTransactionRows(
  */
 export const STATEMENT_MATCH_WINDOW_DAYS = 3;
 
+/**
+ * The anchors a statement printed, which are also the edges of the window
+ * `reconcileAccounts` will measure this batch in. Matching is confined to
+ * them; see `buildStatementTransactionRows`.
+ */
+interface StatementBounds {
+  openingDate?: string;
+  closingDate?: string;
+}
+
+/**
+ * An opening anchor and the previous statement's closing anchor are the same
+ * fact stated twice, and they are supposed to land on the same day. They do
+ * when the printed cycles abut — the opening is placed the day before the
+ * period start, which is the day the last period ended. A servicer that prints
+ * its cycles sharing the boundary day breaks that: BMO heads one HELOC cycle
+ * "THROUGH 07/20" and the next "FROM 07/20", so the closing anchor sits on the
+ * 20th and the next opening is placed on the 19th. Nothing is missing and no
+ * figure disagrees, yet the pair carves out a phantom one-day window — and the
+ * finance charge posted on the 20th falls inside it, reported as a gap against
+ * the month before *and* as the same gap again inside the phantom window.
+ *
+ * So an opening landing one day short of an anchor already on file carrying
+ * the identical balance is moved onto it. Identical is the whole guard: two
+ * different figures a day apart are a real disagreement between two
+ * statements, which is exactly what a hold is for, and this must not paper
+ * over it.
+ */
+async function snapOpeningToPriorAnchor(
+  accountId: number,
+  balances: BalanceRowInput[],
+): Promise<BalanceRowInput[]> {
+  if (!balances.some((b) => b.kind === "opening")) return balances;
+  const existing = await db
+    .select()
+    .from(schema.balanceSnapshots)
+    .where(eq(schema.balanceSnapshots.accountId, accountId));
+  const byDate = new Map(existing.map((e) => [e.date, e.balanceCents]));
+  return balances.map((b) => {
+    if (b.kind !== "opening") return b;
+    const nextDay = addDays(b.date, 1);
+    return byDate.get(nextDay) === b.balanceCents ? { ...b, date: nextDay } : b;
+  });
+}
+
+/** Read the period edges off the balance rows a statement yielded. */
+function statementBounds(balances: BalanceRowInput[]): StatementBounds {
+  return {
+    openingDate: balances.find((b) => b.kind === "opening")?.date,
+    closingDate: balances.find((b) => b.kind === "closing")?.date,
+  };
+}
+
 interface LedgerCandidate {
   id: number;
   date: string;
@@ -322,6 +376,7 @@ async function buildStatementTransactionRows(
   batchId: number,
   accountId: number,
   rows: TxnRowInput[],
+  period?: StatementBounds,
 ) {
   const hashes = computeTxnHashes(rows);
   if (rows.length === 0) return [];
@@ -329,6 +384,32 @@ async function buildStatementTransactionRows(
   // Match on what the statement printed, not on where the row was filed — see
   // `matchDate`. Staging still records the filed date; only the search moves.
   const matchDateOf = (r: TxnRowInput) => r.matchDate ?? r.date;
+
+  /**
+   * A ledger row dated on or before the opening anchor belongs to the previous
+   * statement, which already tied out using it; one dated after the closing
+   * anchor belongs to the next. So a line sitting inside this statement's own
+   * period must not reach across either boundary, however near the row on the
+   * far side happens to be — the match is on amount and date alone, so nothing
+   * else stops it taking a neighbouring period's charge. Measured: an Aug 1
+   * charge for $250.00 took a Jul 30 ledger row of the same amount and an
+   * entirely different merchant, staged itself `duplicate` on the strength of
+   * it, and left the August close short exactly $250.00. Claiming a row the
+   * period does not contain is always wrong arithmetic: it drops the line from
+   * the commit without dropping anything from the window it was measured in.
+   *
+   * The clamped line is the deliberate exception. Its printed date really does
+   * fall at or before the opening anchor — a transaction-dated line that a
+   * posting-dated opening balance rightly excludes — and reaching back for its
+   * counterpart there is the whole reason `matchDate` is kept. Those keep the
+   * plain ±`STATEMENT_MATCH_WINDOW_DAYS` window.
+   */
+  const withinPeriod = (printed: string, candidateDate: string) => {
+    const { openingDate, closingDate } = period ?? {};
+    if (openingDate && printed > openingDate && candidateDate <= openingDate) return false;
+    if (closingDate && printed <= closingDate && candidateDate > closingDate) return false;
+    return true;
+  };
 
   const dates = rows.map(matchDateOf).sort();
   const ledger = await db
@@ -374,7 +455,10 @@ async function buildStatementTransactionRows(
       const printed = matchDateOf(row);
       const candidate = (byAmount.get(row.amountCents) ?? [])
         .filter(
-          (c) => !taken.has(c.id) && Math.abs(daysBetween(c.date, printed)) <= slack,
+          (c) =>
+            !taken.has(c.id) &&
+            Math.abs(daysBetween(c.date, printed)) <= slack &&
+            withinPeriod(printed, c.date),
         )
         // Same wording is the surest sign of the same transaction; after that,
         // the nearest date, then the oldest row, so the result never wobbles.
@@ -406,7 +490,8 @@ async function buildStatementTransactionRows(
       .filter(
         (c) =>
           !taken.has(c.id) &&
-          Math.abs(daysBetween(c.date, printed)) <= STATEMENT_MATCH_WINDOW_DAYS,
+          Math.abs(daysBetween(c.date, printed)) <= STATEMENT_MATCH_WINDOW_DAYS &&
+          withinPeriod(printed, c.date),
       )
       .sort(
         (a, b) =>
@@ -512,9 +597,11 @@ export async function stageBatchRows(
   },
 ) {
   const txns = input.txns ?? [];
-  const balances = input.balances ?? [];
+  const balances = input.matchLedger
+    ? await snapOpeningToPriorAnchor(accountId, input.balances ?? [])
+    : (input.balances ?? []);
   const txnRows = input.matchLedger
-    ? await buildStatementTransactionRows(batchId, accountId, txns)
+    ? await buildStatementTransactionRows(batchId, accountId, txns, statementBounds(balances))
     : await buildTransactionRows(batchId, accountId, txns);
   const balanceRows = await buildBalanceRows(batchId, accountId, balances);
   const staged = [...txnRows, ...balanceRows];
@@ -586,18 +673,24 @@ export async function restageBatchAccount(batchId: number, newAccountId: number)
       balances,
       // Ledger matching is relative to the account too, so a statement moved to
       // a different account has to be re-matched the way it was staged.
-      matchLedger: await isReconcileBatch(batch),
+      matchLedger: isStatementBatch(batch),
     });
   }
 }
 
-/** Does this batch belong to a month-end close rather than a CSV import? */
-async function isReconcileBatch(batch: { sessionId: number | null }) {
-  if (batch.sessionId == null) return false;
-  const session = await db.query.importSessions.findFirst({
-    where: eq(schema.importSessions.id, batch.sessionId),
-  });
-  return session?.purpose === "reconcile";
+/**
+ * Was this batch staged as a statement rather than deduped as a CSV import?
+ *
+ * The source type answers it outright: `intakeStatement` is the only producer
+ * of a `pdf` batch and it always matches the ledger, while both CSV paths
+ * (`/import` and the saved-mapping screen) always dedupe. This used to ask the
+ * session's purpose and accept only `reconcile`, which quietly answered "no"
+ * for every statement in a **bulk** run — so reassigning one to its right
+ * account re-staged it against import dedupe, turning a month the books
+ * already held into a month of `new` rows waiting to be inserted twice.
+ */
+function isStatementBatch(batch: { sourceType: string }) {
+  return batch.sourceType === "pdf";
 }
 
 // --- overlap between files in one upload ---
@@ -954,6 +1047,14 @@ export async function commitBatch(
         .set({ statsJson: JSON.stringify({ ...prior, ...stats }) })
         .where(eq(schema.importBatches.id, batchId));
     }
+  }
+
+  // A statement's period end is the evidence for when this account closes, so
+  // every commit is a chance to sharpen the schedule the "what to grab" list
+  // is built from. Outside the insert transaction and deliberately not fatal:
+  // a failure here loses a hint, not the rows.
+  if (batch.kind === "statement" || batch.kind === "balances") {
+    await refreshObservedStatementDay(account.id);
   }
 
   deleteUpload(batchId);

@@ -7,6 +7,7 @@ import {
   kindForAccountType,
   supportsKindChoice,
 } from "~/lib/accounts";
+import { MONTH_END_DAY, describeStatementDay } from "~/lib/statement-schedule";
 import type { PaneActionResult } from "~/lib/panes";
 import { ACCOUNT_KINDS, ACCOUNT_TYPES, type Account, type AccountType } from "~/db/schema";
 
@@ -134,12 +135,15 @@ export function AccountsPane({ accounts }: { accounts: AccountPaneRow[] }) {
               className={inputClass}
             />
           </Field>
+          <StatementDayField />
           <div className="sm:col-span-2 flex justify-end">
             <Button type="submit">Add account</Button>
           </div>
         </fetcher.Form>
         <p className="mt-2 text-[11px] text-gray-600">
           The last four digits help statement import match a file to the right account.
+          The close day is read back out of the statements you import, so it is worth
+          setting by hand only when you already know it.
         </p>
       </section>
     </div>
@@ -257,6 +261,8 @@ function AccountRow({
           </p>
           <p className="truncate text-[11px] text-gray-600">
             {account.institution} · {ACCOUNT_TYPE_LABELS[account.accountType]}
+            {account.statementDay != null &&
+              ` · closes ${describeStatementDay(account.statementDay)}`}
             {usage.length > 0 && ` · ${usage.join(", ")}`}
           </p>
         </div>
@@ -378,6 +384,10 @@ function EditForm({
           className={inputClass}
         />
       </Field>
+      <StatementDayField
+        defaultDay={account.statementDay}
+        source={account.statementDaySource}
+      />
       <div className="flex justify-end gap-2 sm:col-span-2">
         <Button variant="secondary" size="sm" type="button" onClick={onCancel}>
           Cancel
@@ -393,5 +403,50 @@ function EditForm({
         </p>
       )}
     </fetcher.Form>
+  );
+}
+
+/**
+ * The day this account's statement closes. A select rather than a number box
+ * because there are only 31 answers and one of them — month end — is not a
+ * number anybody would think to type as 31, which is how it is stored.
+ *
+ * Leaving it unset is a real answer: the day is inferred from the statements
+ * already imported, so an account with history needs nothing typed here at all.
+ * Choosing a day marks it as yours and stops that inference overwriting it.
+ */
+function StatementDayField({
+  defaultDay,
+  source,
+}: {
+  defaultDay?: number | null;
+  source?: Account["statementDaySource"];
+}) {
+  return (
+    <Field
+      label={
+        source === "observed" && defaultDay != null
+          ? "Statement closes on (from your imports)"
+          : "Statement closes on"
+      }
+    >
+      {/* What the field was rendered with, so the action can tell an edited
+          day from one that merely rode along on an unrelated save. */}
+      <input type="hidden" name="statementDayWas" value={defaultDay ?? ""} />
+      <input type="hidden" name="statementDaySourceWas" value={source ?? ""} />
+      <select
+        name="statementDay"
+        defaultValue={defaultDay == null ? "" : String(defaultDay)}
+        className={`${selectClass} w-full`}
+      >
+        <option value="">Not set</option>
+        <option value={MONTH_END_DAY}>Last day of the month</option>
+        {Array.from({ length: MONTH_END_DAY - 1 }, (_, i) => i + 1).map((day) => (
+          <option key={day} value={day}>
+            {describeStatementDay(day).replace("the ", "The ")}
+          </option>
+        ))}
+      </select>
+    </Field>
   );
 }

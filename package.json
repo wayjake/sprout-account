@@ -11,10 +11,14 @@
     "db:studio": "drizzle-kit studio",
     "seed": "bun scripts/seed.ts",
     "test:extraction": "bun scripts/test-extraction.ts",
-    "desktop:build": "react-router build && bun scripts/desktop/build.ts && tauri build"
+    "desktop:build": "react-router build && bun scripts/desktop/build.ts && tauri build",
+    "service:install": "sh scripts/service/install.sh",
+    "service:restart": "react-router build && launchctl kickstart -k gui/$(id -u)/local.sprout-account",
+    "service:uninstall": "sh scripts/service/uninstall.sh"
   },
   "dependencies": {
     "@libsql/client": "^0.17.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@react-router/node": "^8",
     "@react-router/serve": "^8",
     "drizzle-orm": "^0.45.2",

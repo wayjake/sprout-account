@@ -329,11 +329,12 @@ export async function importedRegisterSearch(
 // aggregates honor item-level splits.
 const EFFECTIVE_CTE = sql`
   with effective as (
-    select t.date as date, s.amount_cents as amount_cents, s.category_id as category_id
+    select t.date as date, s.amount_cents as amount_cents, s.category_id as category_id,
+           t.is_one_time as is_one_time
     from transaction_splits s
     join transactions t on t.id = s.transaction_id
     union all
-    select t.date, t.amount_cents, t.category_id
+    select t.date, t.amount_cents, t.category_id, t.is_one_time
     from transactions t
     where not exists (select 1 from transaction_splits s where s.transaction_id = t.id)
   )
@@ -418,6 +419,106 @@ export async function topCategories(fromDate: string, toDate: string, limit = 8)
     name: r.name ?? "Uncategorized",
     spendingClass: (r.spending_class ?? null) as SpendingClass | null,
     totalCents: r.total,
+  }));
+}
+
+export interface NetSavingsRow {
+  month: string;
+  /** Recurring income, net of reversals. One-time rows excluded. */
+  incomeCents: number;
+  /** Recurring consumption, net of refunds, as a positive magnitude. */
+  consumptionCents: number;
+  /** `incomeCents - consumptionCents`. The ongoing monthly surplus. */
+  netCents: number;
+  /** The one-time rows held out of the two figures above, for display beside them. */
+  oneTimeIncomeCents: number;
+  oneTimeConsumptionCents: number;
+  /** Flow this month that no figure above can account for — see `netSavingsByMonth`. */
+  uncategorizedCents: number;
+  uncategorizedRows: number;
+  /** Outflows sitting in an income category — always a misfiling. */
+  negativeIncomeCents: number;
+  negativeIncomeRows: number;
+}
+
+/**
+ * Monthly net savings on the *income minus consumption* definition: what the
+ * household earns on an ongoing basis, less what it consumes on an ongoing
+ * basis. Transfer-class rows are absent from both sides by construction — money
+ * moved between the household's own accounts is neither.
+ *
+ * **One-time rows are excluded from both sides, not just from spending.** A
+ * renovation deflates the baseline and a brokerage withdrawal booked as income
+ * inflates it; either one makes next month's projection wrong. They come back
+ * as `oneTimeIncomeCents` / `oneTimeConsumptionCents` so a month still shows
+ * what actually happened alongside what is worth extrapolating.
+ *
+ * **Uncategorized rows are reported, never assumed.** `spendByMonthAndClass`
+ * folds them into spend, which is right for a "where did it go" chart and wrong
+ * here: an unfiled credit-card payment is not consumption, and counting it as
+ * such double-counts the purchases it settles. Leaving them out silently would
+ * be worse — it flatters a month for being unfiled — so the volume and row
+ * count ride along and the caller is expected to show them.
+ *
+ * **Both sides are net sums, so a refund reduces consumption** rather than
+ * being dropped for having the wrong sign. `spendByMonthAndClass` takes only
+ * negatives and therefore overstates spending by every return — fine for a
+ * "where did it go" chart, wrong for a baseline somebody plans against.
+ *
+ * `negativeIncome*` counts the one direction that netting cannot excuse: an
+ * outflow in an income-class category. A refund in a spending category is
+ * ordinary and nets away silently; money *leaving* under an income heading is
+ * always a misfiling, and it hides well — a six-figure tax payment booked as
+ * income quietly cancels most of a month's real income instead of appearing
+ * anywhere as spending.
+ */
+export async function netSavingsByMonth(
+  fromDate: string,
+  toDate: string,
+): Promise<NetSavingsRow[]> {
+  const spendClasses = sql`('base', 'living', 'luxury')`;
+  const isSpend = sql`c.spending_class in ${spendClasses}`;
+  const isIncome = sql`c.spending_class = 'income'`;
+
+  const rows = await db.all<{
+    month: string;
+    income: number;
+    consumption: number;
+    one_time_income: number;
+    one_time_consumption: number;
+    uncategorized: number;
+    uncategorized_rows: number;
+    negative_income: number;
+    negative_income_rows: number;
+  }>(sql`
+    ${EFFECTIVE_CTE}
+    select substr(e.date, 1, 7) as month,
+      sum(case when ${isIncome} and e.is_one_time = 0 then e.amount_cents else 0 end) as income,
+      sum(case when ${isSpend} and e.is_one_time = 0 then -e.amount_cents else 0 end) as consumption,
+      sum(case when ${isIncome} and e.is_one_time = 1 then e.amount_cents else 0 end) as one_time_income,
+      sum(case when ${isSpend} and e.is_one_time = 1 then -e.amount_cents else 0 end) as one_time_consumption,
+      sum(case when e.category_id is null then abs(e.amount_cents) else 0 end) as uncategorized,
+      sum(case when e.category_id is null then 1 else 0 end) as uncategorized_rows,
+      sum(case when ${isIncome} and e.amount_cents < 0 then -e.amount_cents else 0 end) as negative_income,
+      sum(case when ${isIncome} and e.amount_cents < 0 then 1 else 0 end) as negative_income_rows
+    from effective e
+    left join categories c on c.id = e.category_id
+    where e.date >= ${fromDate} and e.date <= ${toDate}
+    group by month
+    order by month
+  `);
+
+  return rows.map((r) => ({
+    month: r.month,
+    incomeCents: r.income,
+    consumptionCents: r.consumption,
+    netCents: r.income - r.consumption,
+    oneTimeIncomeCents: r.one_time_income,
+    oneTimeConsumptionCents: r.one_time_consumption,
+    uncategorizedCents: r.uncategorized,
+    uncategorizedRows: r.uncategorized_rows,
+    negativeIncomeCents: r.negative_income,
+    negativeIncomeRows: r.negative_income_rows,
   }));
 }
 
