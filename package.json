@@ -11,6 +11,7 @@
     "db:studio": "drizzle-kit studio",
     "seed": "bun scripts/seed.ts",
     "test:extraction": "bun scripts/test-extraction.ts",
+    "test:categorize": "bun scripts/test-categorize.ts",
     "desktop:build": "react-router build && bun scripts/desktop/build.ts && tauri build",
     "service:install": "sh scripts/service/install.sh",
     "service:restart": "react-router build && launchctl kickstart -k gui/$(id -u)/local.sprout-account",

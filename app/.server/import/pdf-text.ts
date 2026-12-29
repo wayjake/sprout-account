@@ -185,6 +185,23 @@ export async function auditTransactionsFromText(
 }
 
 /**
+ * The cycle a mortgage/HELOC servicer prints over its activity table, read
+ * deterministically, or null for any other layout. `extractFromPdf` prefers it
+ * to the model's reading of the same heading, which has come back a day off
+ * in both directions on one month's statements.
+ */
+export async function servicerPeriodFromText(
+  buffer: Buffer,
+): Promise<{ start: string; end: string } | null> {
+  try {
+    const period = statementPeriodFromText(await pdfTextItemLines(buffer));
+    return period?.servicer ? { start: period.start, end: period.end } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The printed opening and closing balances alone, for a caller that only needs
  * the figures rather than a proved set of rows.
  *
@@ -236,12 +253,23 @@ function statementBalancesFromText(
  */
 function statementPeriodFromText(
   pages: TextItem[][][],
-): { start: string; end: string } | null {
+): { start: string; end: string; servicer?: true } | null {
   const lines = pages.flatMap((page) => page.map(joinLine));
 
   // A mortgage/HELOC servicer prints the cycle only as the heading of its
   // activity table ("TRANSACTION ACTIVITY FROM 06/19/2026 THROUGH 07/20/2026")
   // and nowhere else on the page, so this is the only reader that can see it.
+  //
+  // The FROM date is the *previous* statement's closing date, not the first
+  // day of new activity: BMO closed 10/20 and 11/20, and headed the next two
+  // cycles "FROM 10/20" and "FROM 11/20". The cycle's finance charge posts on
+  // that closing date, so it belongs to the statement before. Read as the
+  // first day of activity, the opening anchor landed a day early (11/19),
+  // the previous statement's 11/20 finance charge fell between that anchor
+  // and the previous closing one, and the account reported a one-day gap the
+  // size of a month's interest. So the period starts the day after FROM, and
+  // the opening balance lands on FROM itself, beside the closing anchor it
+  // repeats.
   const span = lines
     .map((line) =>
       line.match(
@@ -250,9 +278,9 @@ function statementPeriodFromText(
     )
     .find(Boolean);
   if (span) {
-    const start = isoFromMdy(span[1], span[2], span[3]);
+    const from = isoFromMdy(span[1], span[2], span[3]);
     const end = isoFromMdy(span[4], span[5], span[6]);
-    if (start && end && start <= end) return { start, end };
+    if (from && end && from < end) return { start: addDays(from, 1), end, servicer: true };
   }
 
   const closingLine = lines.find((line) => /statement closing date/i.test(line));
@@ -511,7 +539,17 @@ function auditServicer(
 
       // Items are x-sorted, so the six figures arrive in column order and the
       // description is whatever sits between the process date and the first.
-      const [transaction, , , , fees] = amounts.map((i) => Math.abs(centsOf(i.str.trim())));
+      const signed = amounts.map((i) => centsOf(i.str.trim()));
+      const transaction = Math.abs(signed[0]);
+      const fees = Math.abs(signed[4]);
+      // A row with no Transaction Amount whose allocation columns cancel moves
+      // a figure from one column to another and changes nothing owed. BMO
+      // prints its HELOC annual fee this way, once it has been folded into the
+      // finance charge: Fees $75.00, Other -$75.00. Reading the Fees figure
+      // alone counted it as a $75 row, and the "PAYMENT" glued onto its
+      // description ("PAYMENTELOC ANNUAL FEE") made that row a payment, which
+      // put the payments bucket $75 over the summary and held the statement.
+      if (transaction === 0 && signed.slice(1).reduce((n, c) => n + c, 0) === 0) continue;
       const description = items
         .slice(dateIndex + 1, items.indexOf(amounts[0]))
         .map((i) => i.str)
@@ -530,7 +568,11 @@ function auditServicer(
       });
     }
   }
-  if (rows.length === 0) return null;
+  // An empty activity table is a real reading only when the summary agrees
+  // that nothing was charged or paid: BMO prints "NO TRANSACTION ACTIVITY" for
+  // a month whose only movement is the finance charge, which is added below
+  // from the summary like any other month's.
+  if (rows.length === 0 && (summary.charges !== 0 || summary.payments !== 0)) return null;
 
   // The bucket proof. Each side must match the summary line that names it, so
   // a misread direction cannot be hidden by an equal error on the other side.

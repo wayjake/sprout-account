@@ -1,7 +1,11 @@
 import { z } from "zod";
 import { chatJSON, pdfModel } from "~/.server/openrouter";
 import { mapWithConcurrency, splitPdfPages, type PdfChunk } from "~/.server/import/pdf-split";
-import { auditTransactionsFromText, balancesFromText } from "~/.server/import/pdf-text";
+import {
+  auditTransactionsFromText,
+  balancesFromText,
+  servicerPeriodFromText,
+} from "~/.server/import/pdf-text";
 import { ACCOUNT_TYPE_LABELS, isLiability } from "~/lib/accounts";
 import { formatCents, parseCentsString } from "~/lib/money";
 import { addDays } from "~/lib/dates";
@@ -85,6 +89,21 @@ export async function extractFromPdf(
   // statements, the ones most likely to fail.
   const merged = mergeRaw(raws);
   if (account.kind !== "balance") await fillMissingBalances(merged, buffer);
+
+  // A servicer's printed cycle is read off the text layer, not the model: its
+  // heading names the previous closing date as FROM, which no prompt makes the
+  // model read consistently (see `statementPeriodFromText`). Both balances
+  // then take their dates from that period in `finalize` — the opening on the
+  // previous closing date, the closing on this one — rather than from whatever
+  // day the model attached to them.
+  if (isLiability(account.accountType)) {
+    const printed = await servicerPeriodFromText(buffer);
+    if (printed) {
+      merged.statementStart = printed.start;
+      merged.statementEnd = printed.end;
+      merged.balances = merged.balances.map((b) => ({ ...b, date: null }));
+    }
+  }
   const result = finalize(merged, account);
 
   // The one retry that isn't a dice roll: a deterministic parse of the PDF's
@@ -474,7 +493,11 @@ function finalize(
   // where the printed answer is still at hand, and refuse to be silent about it.
   const opening = openingAnchor;
   const closing = balances.find((b) => b.kind === "closing");
-  if (!balanceOnly && opening && closing && transactions.length > 0) {
+  // A statement with no rows is checked too. A HELOC month with "NO
+  // TRANSACTION ACTIVITY" still moves by its finance charge, which prints only
+  // in the summary; exempting empty statements committed one with nothing in
+  // it, and the ledger came up a month's interest short of its own anchors.
+  if (!balanceOnly && opening && closing) {
     const net = transactions.reduce((n, t) => n + t.amountCents, 0);
     const expected = closing.balanceCents - opening.balanceCents;
     if (net !== expected) {

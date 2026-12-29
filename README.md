@@ -27,8 +27,8 @@ npm run dev
 | Variable | Purpose |
 | --- | --- |
 | `OPENROUTER_API_KEY` | Enables PDF extraction, CSV mapping suggestions, and AI categorization |
-| `OPENROUTER_MODEL` | Model for categorization + CSV column mapping (default `openai/gpt-4o-mini`) |
-| `OPENROUTER_MODEL_PDF` | Model for PDF statement extraction (default `google/gemini-2.5-flash`) |
+| `OPENROUTER_MODEL` | Model for categorization + CSV column mapping (default `anthropic/claude-sonnet-5.6`) |
+| `OPENROUTER_MODEL_PDF` | Model for PDF statement extraction (default `anthropic/claude-haiku-5.5`) |
 | `DATABASE_PATH` | SQLite file location (default `./data/finance.db`) |
 
 Without an API key everything still works except PDF import; CSV mapping falls

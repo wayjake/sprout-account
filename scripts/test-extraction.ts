@@ -47,6 +47,21 @@
  *   bucket proof's tolerance of a glued description, and the cross-check of
  *   the summary's finance charge against the periodic-rate table that
  *   derives it.
+ * - bmo-heloc-september-2026.pdf: the same servicer in a month with "NO
+ *   TRANSACTION ACTIVITY": the balance moves by the finance charge alone,
+ *   which prints only in the summary. The model returned no rows, and the
+ *   tie-out was skipped for an empty statement, so it committed a month's
+ *   interest short of its own anchors. Exercises the tie-out on a zero-row
+ *   statement and the servicer audit's acceptance of an empty table the
+ *   summary confirms.
+ * - bmo-heloc-november-2026.pdf: the same servicer with a draw and the line's
+ *   annual fee in one cycle. The fee row prints no Transaction Amount and
+ *   moves $75 between the Fees and Other columns (+75 / -75), because it was
+ *   already folded into the finance charge; its description arrives glued as
+ *   "PAYMENTELOC ANNUAL FEE". Read off the Fees column alone it became a $75
+ *   payment, the payments bucket missed the summary by exactly that, and a
+ *   statement carrying a large construction draw was held. Exercises the
+ *   skip for a zero-transaction row whose allocation columns cancel.
  * - amex-everyday-feb-2026.pdf: prints no statement period at all and dates its
  *   "Previous Balance" nowhere, so the model had nothing to put in the opening
  *   balance's date and dropped the entry outright. That statement then ties out
@@ -75,6 +90,8 @@ const FIXTURES: { file: string; accountType: AccountType }[] = [
   { file: "amex-everyday-feb-2026.pdf", accountType: "credit_card" },
   { file: "bmo-heloc-july-2026.pdf", accountType: "line_of_credit" },
   { file: "bmo-heloc-august-2026.pdf", accountType: "line_of_credit" },
+  { file: "bmo-heloc-september-2026.pdf", accountType: "line_of_credit" },
+  { file: "bmo-heloc-november-2026.pdf", accountType: "line_of_credit" },
 ];
 
 const args = process.argv.slice(2).filter((a) => a !== "--dump");

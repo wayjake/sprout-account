@@ -145,7 +145,7 @@ export async function chatJSON<T>({
   schema,
   schemaName,
 }: ChatJSONOptions<T>): Promise<T> {
-  const resolvedModel = model ?? process.env.OPENROUTER_MODEL ?? "openai/gpt-4o-mini";
+  const resolvedModel = model ?? process.env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-5.6";
   const jsonSchema = z.toJSONSchema(schema);
   requireAllProperties(jsonSchema);
   const messages: { role: string; content: string | ContentPart[] }[] = [
@@ -189,5 +189,5 @@ export async function chatJSON<T>({
 }
 
 export function pdfModel(): string {
-  return process.env.OPENROUTER_MODEL_PDF ?? process.env.OPENROUTER_MODEL ?? "google/gemini-2.5-flash";
+  return process.env.OPENROUTER_MODEL_PDF ?? process.env.OPENROUTER_MODEL ?? "anthropic/claude-haiku-5.5";
 }

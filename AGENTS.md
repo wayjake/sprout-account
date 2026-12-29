@@ -14,6 +14,7 @@ Sprout Account is a local household finance app built with React Router, Drizzle
 - `npm run db:studio`: inspect the database with Drizzle Studio.
 - `npm run seed`: insert starter categories; add `-- --fake 12000` for generated test data.
 - `npm run test:extraction`: run statement extraction checks against `scripts/fixtures/`.
+- `npm run test:categorize`: score the categorization model against the ledger's hand-filed rows (`-- --model a,b` compares models).
 - `npm run desktop:build`: build the web app, Bun sidecar, and Tauri desktop bundle.
 
 ## Coding Style & Naming Conventions
@@ -22,7 +23,7 @@ Use TypeScript with strict mode and ES modules. Prefer existing route/action/loa
 
 ## Testing Guidelines
 
-There is no broad unit test suite or linter. Run `npm run typecheck` before handing off code. For import or PDF extraction changes, run `npm run test:extraction`. Its fixtures live in `scripts/fixtures/` but are gitignored and absent from a fresh clone — they are real statements holding real personal data, and this repository is public. Never commit a statement PDF. Use fake seeded data for pagination, dashboard, and performance-oriented UI checks.
+There is no broad unit test suite or linter. Run `npm run typecheck` before handing off code. For import or PDF extraction changes, or a change to `OPENROUTER_MODEL_PDF`, run `npm run test:extraction`; for a change to the categorize prompt or `OPENROUTER_MODEL`, run `npm run test:categorize`. Its fixtures live in `scripts/fixtures/` but are gitignored and absent from a fresh clone — they are real statements holding real personal data, and this repository is public. Never commit a statement PDF. Use fake seeded data for pagination, dashboard, and performance-oriented UI checks.
 
 ## Commit & Pull Request Guidelines
 
